@@ -15,6 +15,7 @@
   "include": [
     "src/bridge-config.ts",
     "src/claude-bridge.ts",
+    "src/token-pool.ts",
     "test/**/*.ts",
     "typecheck/**/*.ts"
   ]
