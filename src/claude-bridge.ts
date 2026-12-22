@@ -33,6 +33,18 @@ import {
   wrapSystemPromptAsInstructions,
 } from "./bridge-config.ts";
 import type { AffinityHeaderExamination, BridgeConfig } from "./bridge-config.ts";
+import {
+  classifyLimit,
+  loadPoolState,
+  loadTokenPool,
+  newLimitSignals,
+  observeLimitSignal,
+  poolExhaustedBody,
+  savePoolState,
+  selectToken,
+  type LimitSignals,
+  type PoolEntry,
+} from "./token-pool.ts";
 export type { AffinityHeaderExamination } from "./bridge-config.ts";
 
 export type { BridgeConfig, McpServerEntry } from "./bridge-config.ts";
@@ -383,6 +395,33 @@ interface RequestTurnState {
    * as "after a tool", which is the safe side.
    */
   toolUseSeen: boolean;
+  /**
+   * What the SDK said about usage limits during the CURRENT attempt. Reset
+   * before every attempt. Read only when the cell has a token pool
+   * (booqi-app/infra#436 slice 3b).
+   */
+  limit: LimitSignals;
+  /**
+   * The pool token the current attempt runs on, or `undefined` when the cell
+   * has no token pool -- then no `env` option is set and the SDK's CLI reads
+   * `.credentials.json` exactly as before. NEVER logged.
+   */
+  poolToken?: string;
+}
+
+/**
+ * The SDK `env` option carrying a pool token, or nothing.
+ *
+ * `env` REPLACES the CLI subprocess environment (SDK 0.3.263 docs), so the
+ * bridge's own environment is spread in first and only
+ * `CLAUDE_CODE_OAUTH_TOKEN` is overridden. That variable takes precedence over
+ * `.credentials.json` in the bundled CLI -- measured with fake tokens against
+ * a local mock API: with both present the request carried the environment
+ * token. booqi-app/infra#436 slice 3b.
+ */
+function applyPoolToken(options: Record<string, any>, turn: RequestTurnState): void {
+  if (turn.poolToken === undefined) return;
+  options.env = { ...process.env, CLAUDE_CODE_OAUTH_TOKEN: turn.poolToken };
 }
 
 /**
@@ -771,14 +810,43 @@ export async function executeWithRetries(
   let summaryDelivered = false;
 
   // Per request, shared by every attempt. See `RequestTurnState`.
-  const turn: RequestTurnState = { toolUseSeen: false };
+  const turn: RequestTurnState = { toolUseSeen: false, limit: newLimitSignals() };
+
+  // The cell's token pool (booqi-app/infra#436 slice 3b). `null` -- no
+  // `CLAUDE_CONFIG_DIR`, no `token-pool.json`, or an unusable one -- leaves
+  // every line below exactly as it was before the pool existed.
+  const pool = loadTokenPool(process.env.CLAUDE_CONFIG_DIR, bridgeLog);
+  let poolEntry: PoolEntry | undefined;
+  /** Set once the one limit rotation of this request has been spent. */
+  let rotated = false;
+  /** Set on the rotation attempt only: it runs at once, with no backoff. */
+  let rotateNow = false;
+  /** When every pool token is cooling down: the earliest reset, epoch ms. */
+  let exhaustedUntil: number | undefined;
+
+  if (pool) {
+    const selection = selectToken(pool, loadPoolState(pool.dir, bridgeLog), Date.now());
+    if (selection.kind === "exhausted") {
+      exhaustedUntil = selection.earliestReset;
+    } else {
+      poolEntry = selection.entry;
+      turn.poolToken = poolEntry.accessToken;
+      if (selection.index > 0) {
+        bridgeLog(`Claude Runner token pool: request ${requestId} uses slot ${selection.index} '${poolEntry.label}' (sha256 ${poolEntry.fingerprint}); earlier slots are cooling down (infra#436)`);
+      }
+    }
+  }
 
   try {
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      if (attempt > 0) {
+    // The limit rotation is ONE extra attempt on top of `maxRetries`, so a
+    // cell configured with `maxRetries: 0` still rotates once.
+    for (let attempt = 0; exhaustedUntil === undefined && attempt <= maxRetries + (rotated ? 1 : 0); attempt++) {
+      if (attempt > 0 && !rotateNow) {
         const delay = RETRY_DELAYS[attempt - 1] ?? 2000;
         await new Promise((r) => setTimeout(r, delay));
       }
+      rotateNow = false;
+      turn.limit = newLimitSignals();
 
       try {
         // In `"replace"` mode the system prompt goes out as an OPTION on
@@ -852,6 +920,45 @@ export async function executeWithRetries(
           return;
         }
 
+        // A session or weekly limit on a pool token (booqi-app/infra#436
+        // slice 3b). Read from the SDK's structured `rate_limit_event` /
+        // assistant `error: "rate_limit"` first, the text only as a fallback.
+        // Checked BEFORE the stale-session branch below, whose /session/i
+        // would otherwise read "You've hit your session limit" as a stale
+        // session, and before the transient branch, which would retry the
+        // same limited token.
+        if (pool && poolEntry) {
+          const now = Date.now();
+          const verdict = classifyLimit(turn.limit, lastError, now);
+          if (verdict) {
+            const state = loadPoolState(pool.dir, bridgeLog);
+            state[poolEntry.label] = { until: verdict.resetAt, fingerprint: poolEntry.fingerprint, reason: verdict.reason };
+            try {
+              savePoolState(pool.dir, state, now);
+            } catch (saveErr: any) {
+              bridgeLog(`Claude Runner token pool: cannot persist the cooldown (${String(saveErr?.code ?? "error")}); it holds for this request only (infra#436)`);
+            }
+            bridgeLog(`Claude Runner token pool: '${poolEntry.label}' (sha256 ${poolEntry.fingerprint}) hit a ${verdict.reason} limit; cooling down until ${new Date(verdict.resetAt).toISOString()}${verdict.parsed ? "" : " (reset time unreadable, default backoff)"} (infra#436)`);
+            const next = selectToken(pool, state, now, new Set([poolEntry.label]));
+            if (next.kind === "exhausted") {
+              exhaustedUntil = next.earliestReset;
+              break;
+            }
+            // One rotation per request, and never after a tool call: the
+            // no-resend rule of booqi-app/app#318 row 1 holds for a rotation
+            // exactly as for any other retry.
+            if (!rotated && !turn.toolUseSeen) {
+              rotated = true;
+              rotateNow = true;
+              poolEntry = next.entry;
+              turn.poolToken = poolEntry.accessToken;
+              bridgeLog(`Claude Runner token pool: request ${requestId} retries once on slot ${next.index} '${poolEntry.label}' (sha256 ${poolEntry.fingerprint}) (infra#436)`);
+              continue;
+            }
+            break;
+          }
+        }
+
         // A turn that called a tool is never run again -- not as a transient
         // retry and not as a stale-session retry. The tool may have written;
         // running the turn again would write again. The 502 below then tells
@@ -889,6 +996,16 @@ export async function executeWithRetries(
           break;
         }
       }
+    }
+
+    if (exhaustedUntil !== undefined && !res.headersSent) {
+      // Every pool token is cooling down: a TYPED answer carrying the earliest
+      // reset (booqi-app/infra#436 slice 3b; item 5's message reads it).
+      // `x-should-retry: false` because a resend within milliseconds cannot
+      // succeed and would only re-read the same state.
+      res.writeHead(429, { "Content-Type": "application/json", ...NO_RESEND_HEADERS });
+      res.end(JSON.stringify(poolExhaustedBody(exhaustedUntil)));
+      return;
     }
 
     if (!res.headersSent) {
@@ -945,6 +1062,7 @@ async function handleStreamingResponse(
     model, systemPrompt, resumeSessionId, newSessionId, config, abortController,
     { chatSessionId, affinityHeaders, log: hintLog },
   );
+  applyPoolToken(options, turn);
 
   const q = (await getQuery())({ prompt, options });
   activeQueries.set(requestId, abortController);
@@ -990,6 +1108,7 @@ async function handleStreamingResponse(
     for await (const msg of q) {
       if (provesLiveSession(msg)) sessionAlive = true;
       if (announcesToolUse(msg)) turn.toolUseSeen = true;
+      observeLimitSignal(msg, turn.limit);
 
       // Token-level streaming deltas
       if (msg.type === "stream_event") {
@@ -1149,6 +1268,7 @@ async function handleNonStreamingResponse(
     model, systemPrompt, resumeSessionId, newSessionId, config, abortController,
     { chatSessionId, affinityHeaders, log: hintLog },
   );
+  applyPoolToken(options, turn);
 
   const q = (await getQuery())({ prompt, options });
   activeQueries.set(requestId, abortController);
@@ -1160,6 +1280,7 @@ async function handleNonStreamingResponse(
     for await (const msg of q) {
       if (provesLiveSession(msg)) sessionAlive = true;
       if (announcesToolUse(msg)) turn.toolUseSeen = true;
+      observeLimitSignal(msg, turn.limit);
       if (msg.type === "result") {
         const result = msg as any;
         if (result.session_id) {

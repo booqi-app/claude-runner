@@ -158,3 +158,18 @@ export const systemPromptIsTheOnlySuchOption: SystemPromptIsTheOnlySuchOption = 
 export const systemPromptAcceptsAString: SystemPromptAcceptsAString = true;
 export const systemPromptIsOptional: SystemPromptIsOptional = true;
 export const presetAppendFormStillTypechecks: PresetAppendFormStillTypechecks = true;
+
+/* -------------------------------------------------------------------------
+ * The token pool's `env` option (booqi-app/infra#436 slice 3b).
+ *
+ * `src/claude-bridge.ts` (`applyPoolToken`) sets `env` on the query options
+ * when the cell has a token pool. It is set outside `buildQueryOptions`, so it
+ * is not in SDK_OPTION_NAMES; this asserts the name and the value shape here
+ * instead. An invented name would be silently discarded by the SDK and the
+ * rotation would run every attempt on the same `.credentials.json` token.
+ */
+type EnvIsAnOptionTakingStrings = Record<string, string | undefined> extends NonNullable<Options["env"]>
+  ? true
+  : ["Options['env'] no longer accepts a string record; re-check applyPoolToken in src/claude-bridge.ts"];
+
+export const envIsAnOptionTakingStrings: EnvIsAnOptionTakingStrings = true;
