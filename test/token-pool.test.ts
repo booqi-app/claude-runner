@@ -32,6 +32,7 @@ import {
   newLimitSignals,
   observeLimitSignal,
   parseResetText,
+  poolExhaustedBody,
   savePoolState,
   selectToken,
 } from "../src/token-pool.ts";
@@ -394,6 +395,10 @@ test("a pool: every token limited -> typed 429 with the earliest reset, then no 
   assert.equal(body.error.type, POOL_EXHAUSTED_TYPE);
   assert.equal(body.error.code, POOL_EXHAUSTED_TYPE);
   assert.equal(body.error.reset_at, new Date(resetEpochS * 1000).toISOString());
+  assert.equal(
+    body.error.message,
+    `token_pool_exhausted: every model token of this cell is cooling down; reset at ${body.error.reset_at}.`,
+  );
 
   const again = await request(dir, { [TOK_A]: "limit", [TOK_B]: "limit" });
   assert.equal(again.calls.length, 0, "a cell whose every token is cooling must not call the model (no retry storm)");
@@ -491,4 +496,46 @@ test("a pool: a cooldown that cannot be persisted still holds for the rest of th
   } finally {
     chmodSync(dir, 0o700);
   }
+});
+
+// ── The exhausted message: a cross-repo contract (infra#436 item 5) ──
+//
+// OpenClaw 2026.7.1-beta.5 (the cell image's pin) drops `type`, `code` and
+// `reset_at` from this 429 and forwards only `error.message`, and only
+// because it contains the hint word `reset`. The Booqi cell reads the message
+// back in booqi-app/app `apps/cell/src/openclaw.ts` (`poolExhaustedFrom`,
+// pinned by `apps/cell/test/pool-exhausted.test.ts`, app#896). The literal
+// below is byte for byte the runner part of that test's `BETA5_MARKER`
+// fixture. Changing it means changing the app parser and its test together.
+
+test("the exhausted body: the exact message the app cell parser reads, with type, code and reset_at unchanged", () => {
+  const body = poolExhaustedBody(Date.UTC(2026, 11, 26, 16, 0, 0)) as {
+    error: Record<string, unknown>;
+  };
+  assert.deepEqual(body, {
+    error: {
+      message: "token_pool_exhausted: every model token of this cell is cooling down; reset at 2026-12-26T16:00:00.000Z.",
+      type: "token_pool_exhausted",
+      code: "token_pool_exhausted",
+      reset_at: "2026-12-26T16:00:00.000Z",
+    },
+  });
+});
+
+test("the exhausted message survives OpenClaw beta.5 and the app cell parser's shape (mirrored regexes)", () => {
+  const resetAt = "2027-01-02T03:04:05.000Z";
+  const message = String((poolExhaustedBody(Date.parse(resetAt)) as { error: Record<string, unknown> }).error.message);
+  // Mirrors of booqi-app/app `apps/cell/src/openclaw.ts` at app#896 (8e19a739).
+  // A MIRROR, not the source: the app test is the authority; this catches a
+  // runner-side drift without a cross-repo checkout.
+  const POOL_EXHAUSTED_PREFIX = /^(?:FailoverError:\s*)?(?:\u26a0\ufe0f?\s*)?token_pool_exhausted:/u;
+  const ISO_INSTANT = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z/g;
+  for (const forwarded of [message, `FailoverError: \u26a0\ufe0f ${message}`]) {
+    assert.match(forwarded, POOL_EXHAUSTED_PREFIX);
+    assert.deepEqual([...forwarded.matchAll(ISO_INSTANT)].map((m) => m[0]), [resetAt], "exactly one instant, the reset");
+  }
+  // OpenClaw keeps a provider message only with a hint word (`\breset\b` on
+  // both measured releases), and caps it at 240 characters.
+  assert.match(message, /\breset\b/i);
+  assert.ok(message.length < 240, `message is ${message.length} chars`);
 });

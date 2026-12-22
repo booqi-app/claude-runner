@@ -418,12 +418,36 @@ function zonedToUtc(y: number, mo: number, d: number, h: number, mi: number, zon
 /** `error.type` and `error.code` of the all-tokens-cooling answer. Machine-readable; infra#436 item 5 reads it. */
 export const POOL_EXHAUSTED_TYPE = "token_pool_exhausted";
 
+/**
+ * `error.message` of the all-tokens-cooling answer, for the earliest reset
+ * `resetAt` (a `Date.prototype.toISOString()` value).
+ *
+ * CROSS-REPO CONTRACT (infra#436 item 5). The exact wording is load-bearing,
+ * not cosmetic. OpenClaw 2026.7.1-beta.5 (the Booqi cell image's pin) turns
+ * this 429 into a `FailoverError` WITHOUT a code and without `reset_at`; the
+ * provider message survives only when it contains one of OpenClaw's hint
+ * words, and `reset` is one. The cell then reads the message back in
+ * booqi-app/app `apps/cell/src/openclaw.ts` (`poolExhaustedFrom`, the
+ * `POOL_EXHAUSTED_PREFIX` and `ISO_INSTANT` regexes, pinned by
+ * `apps/cell/test/pool-exhausted.test.ts`, merged in app#896). That parser
+ * needs:
+ *  - the message to START with `token_pool_exhausted:` (the marker; OpenClaw
+ *    may prepend `FailoverError: ` and `⚠️ `, nothing else);
+ *  - exactly ONE ISO 8601 UTC instant, seconds required, `Z` required;
+ *  - the word `reset`, so OpenClaw keeps the message at all.
+ * Changing a byte here means changing that parser and its test in the same
+ * breath. `test/token-pool.test.ts` pins the literal.
+ */
+export function poolExhaustedMessage(resetAt: string): string {
+  return `${POOL_EXHAUSTED_TYPE}: every model token of this cell is cooling down; reset at ${resetAt}.`;
+}
+
 /** The JSON body of the all-tokens-cooling answer. No token, no label. */
 export function poolExhaustedBody(earliestReset: number): Record<string, unknown> {
   const resetAt = new Date(earliestReset).toISOString();
   return {
     error: {
-      message: `Every model token of this cell is cooling down after a usage limit; the earliest is available again at ${resetAt}.`,
+      message: poolExhaustedMessage(resetAt),
       type: POOL_EXHAUSTED_TYPE,
       code: POOL_EXHAUSTED_TYPE,
       reset_at: resetAt,
