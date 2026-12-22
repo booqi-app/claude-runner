@@ -11,9 +11,9 @@
  * with `anthropic-ratelimit-unified-status: rejected`.
  */
 
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, linkSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,8 +40,17 @@ const TOK_A = "fake-token-alpha-0000";
 const TOK_B = "fake-token-bravo-1111";
 const TOK_C = "fake-token-charlie-2222";
 
+const created: string[] = [];
+after(() => {
+  for (const dir of created) {
+    try { chmodSync(dir, 0o700); } catch { /* gone */ }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 function cellDir(pool?: unknown, mode = 0o600): string {
   const dir = mkdtempSync(join(tmpdir(), "token-pool-test-"));
+  created.push(dir);
   if (pool !== undefined) {
     writeFileSync(join(dir, TOKEN_POOL_FILE), typeof pool === "string" ? pool : JSON.stringify(pool), { mode });
     chmodSync(join(dir, TOKEN_POOL_FILE), mode);
@@ -85,6 +94,19 @@ for (const [name, content] of [
     for (const t of [TOK_A, TOK_B]) assert.ok(!logs[0].includes(t), "a token value reached a log line");
   });
 }
+
+test("a label that is not label-shaped is refused WITHOUT being printed (a token in the wrong key, a forged log line)", () => {
+  for (const pool of [
+    [{ label: TOK_A, accessToken: "x" }, { label: TOK_A, accessToken: "y" }].map((e) => ({ ...e, label: `${e.label}\u0000` })),
+    [{ label: "ok-label", accessToken: TOK_A }, { label: "evil\nClaude Runner forged line", accessToken: TOK_B }],
+    [{ label: `sk-ant-oat01-${"Z".repeat(80)}`, accessToken: TOK_A }],
+  ]) {
+    const logs: string[] = [];
+    assert.equal(loadTokenPool(cellDir(pool), (m) => logs.push(m)), null);
+    assert.equal(logs.length, 1);
+    assert.ok(!logs[0].includes("\n") && !logs[0].includes(TOK_A) && !logs[0].includes("sk-ant") && !logs[0].includes("forged"), logs[0]);
+  }
+});
 
 test("a pool readable by group or others is refused", () => {
   const logs: string[] = [];
@@ -143,6 +165,16 @@ test("a symlink planted at the state path is replaced, never written through", (
   savePoolState(dir, { a: { until: Date.now() + 1000, fingerprint: "x", reason: "r" } }, Date.now());
   assert.equal(readFileSync(victim, "utf8"), "untouched");
   assert.ok(statSync(join(dir, TOKEN_POOL_STATE_FILE)).isFile());
+});
+
+test("a cooldown beyond the eight-day cap is ignored on READ (a planted or clock-jumped state file)", () => {
+  const dir = cellDir(POOL_AB);
+  const now = Date.parse("2026-12-22T15:00:00Z");
+  writeFileSync(join(dir, TOKEN_POOL_STATE_FILE), JSON.stringify({ version: 1, cooldowns: {
+    "secondary-setup-token": { until: "2099-01-01T00:00:00Z", fingerprint: fingerprintOf(TOK_A), reason: "x" },
+    "cell-pool-setup-token-1": { until: "2026-12-23T15:00:00Z", fingerprint: fingerprintOf(TOK_B), reason: "x" },
+  } }), { mode: 0o600 });
+  assert.deepEqual(Object.keys(loadPoolState(dir, () => {}, now)), ["cell-pool-setup-token-1"]);
 });
 
 test("a malformed state file is an empty state", () => {
@@ -232,19 +264,36 @@ const config: BridgeConfig = {
   port: 7779, workDir: "/tmp", skipPermissions: true, maxRetries: 0, queueMinDelayMs: 0, queueMaxDelayMs: 0,
 };
 
-type Behaviour = "ok" | "limit" | "limit-text" | "tool-then-limit";
+type Behaviour = "ok" | "limit" | "limit-text" | "tool-then-limit" | "text-then-limit";
 
 /** A fake `query()` that answers according to the token the attempt runs on. */
-function tokenQuery(byToken: Record<string, Behaviour>, calls: Array<{ token: string | undefined; hasEnv: boolean; resume?: string }>, resetEpochS: number): QueryFn {
+type Call = { token: string | undefined; hasEnv: boolean; resume?: string; sessionId?: string };
+
+/**
+ * Like the real CLI, this fake REFUSES a `sessionId` it has already started a
+ * transcript for ("Session ID ... is already in use", measured on 0.3.263):
+ * a rotation that reuses the new-session id of the limited attempt must fail
+ * here exactly as it fails in a cell.
+ */
+function tokenQuery(byToken: Record<string, Behaviour>, calls: Call[], resetEpochS: number): QueryFn {
+  const started = new Set<string>();
   return (({ options }: any) => {
     const token: string | undefined = options.env?.CLAUDE_CODE_OAUTH_TOKEN;
-    calls.push({ token, hasEnv: "env" in options, resume: options.resume });
+    calls.push({ token, hasEnv: "env" in options, resume: options.resume, sessionId: options.sessionId });
     const behaviour = byToken[token ?? "<credentials.json>"] ?? "ok";
+    const sessionId: string | undefined = options.sessionId;
     return (async function* () {
+      if (sessionId !== undefined) {
+        if (started.has(sessionId)) throw new Error(`Session ID ${sessionId} is already in use.`);
+        started.add(sessionId);
+      }
       yield { type: "system", subtype: "init", session_id: "s-1" } as any;
       if (behaviour === "ok") {
         yield { type: "result", subtype: "success", is_error: false, result: "answer", session_id: "s-1" } as any;
         return;
+      }
+      if (behaviour === "text-then-limit") {
+        yield { type: "stream_event", session_id: "s-1", event: { type: "content_block_delta", delta: { type: "text_delta", text: "partial " } } } as any;
       }
       if (behaviour === "tool-then-limit") {
         yield { type: "assistant", session_id: "s-1", message: { content: [{ type: "tool_use", id: "t", name: "x", input: {} }] } } as any;
@@ -274,7 +323,7 @@ async function request(dir: string | undefined, byToken: Record<string, Behaviou
   if (dir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = dir;
   const { sessionStore } = __testing.initialiseStores(opts.bridgeConfig ?? config);
   if (opts.resume) sessionStore.record("conv-1", opts.resume);
-  const calls: Array<{ token: string | undefined; hasEnv: boolean; resume?: string }> = [];
+  const calls: Call[] = [];
   const logs: string[] = [];
   const resetEpochS = opts.resetEpochS ?? Math.floor(Date.now() / 1000) + 2 * 86400;
   __testing.setQuery(tokenQuery(byToken, calls, resetEpochS));
@@ -319,6 +368,9 @@ for (const stream of [false, true]) {
     const { calls, res, resetEpochS } = await request(dir, { [TOK_A]: "limit" }, { stream });
     assert.deepEqual(calls.map((c) => c.token), [TOK_A, TOK_B]);
     assert.equal(res.statusCode, 200);
+    assert.equal(calls[1].resume, undefined);
+    assert.ok(calls[1].sessionId && calls[1].sessionId !== calls[0].sessionId,
+      "a new-session rotation must not reuse the limited attempt's session id (the CLI refuses it)");
     const state = loadPoolState(dir, () => {});
     assert.equal(state["secondary-setup-token"].until, resetEpochS * 1000);
     assert.equal(state["secondary-setup-token"].fingerprint, fingerprintOf(TOK_A));
@@ -404,4 +456,39 @@ test("a pool: an unusable pool file falls back to the cell credential", async ()
   const { calls, res } = await request(dir, {});
   assert.equal(calls[0].hasEnv, false);
   assert.equal(res.statusCode, 200);
+});
+
+test("a pool: the rotation runs at once, without the transient backoff", async () => {
+  const dir = cellDir(POOL_AB);
+  const t0 = Date.now();
+  const { calls, res } = await request(dir, { [TOK_A]: "limit" }, { bridgeConfig: { ...config, maxRetries: 2 } });
+  assert.deepEqual(calls.map((c) => c.token), [TOK_A, TOK_B]);
+  assert.equal(res.statusCode, 200);
+  assert.ok(Date.now() - t0 < 800, `the rotation waited ${Date.now() - t0} ms; the transient backoff is 1000 ms`);
+});
+
+test("a pool (streaming): a limit AFTER answer text streamed is not retried but still cools the token", async () => {
+  const dir = cellDir(POOL_AB);
+  const { calls, res } = await request(dir, { [TOK_A]: "text-then-limit" }, { stream: true });
+  assert.deepEqual(calls.map((c) => c.token), [TOK_A]);
+  assert.equal(res.statusCode, 200);
+  assert.match(res.body, /"error"/);
+  assert.ok(loadPoolState(dir, () => {})["secondary-setup-token"], "the late limit left no cooldown");
+  const next = await request(dir, {});
+  assert.deepEqual(next.calls.map((c) => c.token), [TOK_B]);
+});
+
+test("a pool: a cooldown that cannot be persisted still holds for the rest of the request", async (t) => {
+  if (process.getuid?.() === 0) t.skip("root ignores the directory mode; the arm needs an unwritable directory");
+  const dir = cellDir(POOL_AB);
+  chmodSync(dir, 0o500);
+  try {
+    const { calls, res, logs } = await request(dir, { [TOK_A]: "limit", [TOK_B]: "limit" });
+    assert.deepEqual(calls.map((c) => c.token), [TOK_A, TOK_B]);
+    assert.ok(logs.some((l) => l.includes("cannot persist")), "precondition: the save really failed");
+    assert.equal(res.statusCode, 429, "slot 0's in-memory cooldown was lost, so the all-cooling answer did not fire");
+    assert.equal(JSON.parse(res.body).error.type, POOL_EXHAUSTED_TYPE);
+  } finally {
+    chmodSync(dir, 0o700);
+  }
 });

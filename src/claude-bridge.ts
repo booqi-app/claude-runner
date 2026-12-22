@@ -44,6 +44,7 @@ import {
   selectToken,
   type LimitSignals,
   type PoolEntry,
+  type PoolState,
 } from "./token-pool.ts";
 export type { AffinityHeaderExamination } from "./bridge-config.ts";
 
@@ -407,6 +408,12 @@ interface RequestTurnState {
    * `.credentials.json` exactly as before. NEVER logged.
    */
   poolToken?: string;
+  /**
+   * The error of a streaming attempt that failed AFTER answer text went out.
+   * Such an attempt is not retried, but a limit it reports still puts the
+   * token on cooldown (booqi-app/infra#436 slice 3b).
+   */
+  lateError?: string;
 }
 
 /**
@@ -823,6 +830,33 @@ export async function executeWithRetries(
   let rotateNow = false;
   /** When every pool token is cooling down: the earliest reset, epoch ms. */
   let exhaustedUntil: number | undefined;
+  /**
+   * The cooldowns THIS request recorded. Merged over the state re-read from
+   * disk, so a cooldown that could not be persisted still holds for the rest
+   * of the request.
+   */
+  const recorded: PoolState = {};
+
+  /**
+   * If the current attempt hit a limit: record the cooldown of the current
+   * pool entry (persisted, and in `recorded`) and answer the merged state.
+   * `null` when the attempt was not a limit, or the cell has no pool.
+   */
+  const recordLimit = (errorText: string): { state: PoolState; now: number } | null => {
+    if (!pool || !poolEntry) return null;
+    const now = Date.now();
+    const verdict = classifyLimit(turn.limit, errorText, now);
+    if (!verdict) return null;
+    recorded[poolEntry.label] = { until: verdict.resetAt, fingerprint: poolEntry.fingerprint, reason: verdict.reason };
+    const state = { ...loadPoolState(pool.dir, bridgeLog), ...recorded };
+    try {
+      savePoolState(pool.dir, state, now);
+    } catch (saveErr: any) {
+      bridgeLog(`Claude Runner token pool: cannot persist the cooldown (${String(saveErr?.code ?? "error")}); it holds for this request only (infra#436)`);
+    }
+    bridgeLog(`Claude Runner token pool: '${poolEntry.label}' (sha256 ${poolEntry.fingerprint}) hit a ${verdict.reason} limit; cooling down until ${new Date(verdict.resetAt).toISOString()}${verdict.parsed ? "" : " (reset time unreadable, default backoff)"} (infra#436)`);
+    return { state, now };
+  };
 
   if (pool) {
     const selection = selectToken(pool, loadPoolState(pool.dir, bridgeLog), Date.now());
@@ -847,6 +881,7 @@ export async function executeWithRetries(
       }
       rotateNow = false;
       turn.limit = newLimitSignals();
+      turn.lateError = undefined;
 
       try {
         // In `"replace"` mode the system prompt goes out as an OPTION on
@@ -909,6 +944,9 @@ export async function executeWithRetries(
           );
         }
         summaryDelivered = true;
+        // A limit reported after answer text had streamed: no retry (the
+        // answer is partly out), but the token still cools down.
+        if (turn.lateError !== undefined) recordLimit(turn.lateError);
         return;
       } catch (err: any) {
         lastError = err.message ?? String(err);
@@ -927,36 +965,33 @@ export async function executeWithRetries(
         // would otherwise read "You've hit your session limit" as a stale
         // session, and before the transient branch, which would retry the
         // same limited token.
-        if (pool && poolEntry) {
-          const now = Date.now();
-          const verdict = classifyLimit(turn.limit, lastError, now);
-          if (verdict) {
-            const state = loadPoolState(pool.dir, bridgeLog);
-            state[poolEntry.label] = { until: verdict.resetAt, fingerprint: poolEntry.fingerprint, reason: verdict.reason };
-            try {
-              savePoolState(pool.dir, state, now);
-            } catch (saveErr: any) {
-              bridgeLog(`Claude Runner token pool: cannot persist the cooldown (${String(saveErr?.code ?? "error")}); it holds for this request only (infra#436)`);
-            }
-            bridgeLog(`Claude Runner token pool: '${poolEntry.label}' (sha256 ${poolEntry.fingerprint}) hit a ${verdict.reason} limit; cooling down until ${new Date(verdict.resetAt).toISOString()}${verdict.parsed ? "" : " (reset time unreadable, default backoff)"} (infra#436)`);
-            const next = selectToken(pool, state, now, new Set([poolEntry.label]));
-            if (next.kind === "exhausted") {
-              exhaustedUntil = next.earliestReset;
-              break;
-            }
-            // One rotation per request, and never after a tool call: the
-            // no-resend rule of booqi-app/app#318 row 1 holds for a rotation
-            // exactly as for any other retry.
-            if (!rotated && !turn.toolUseSeen) {
-              rotated = true;
-              rotateNow = true;
-              poolEntry = next.entry;
-              turn.poolToken = poolEntry.accessToken;
-              bridgeLog(`Claude Runner token pool: request ${requestId} retries once on slot ${next.index} '${poolEntry.label}' (sha256 ${poolEntry.fingerprint}) (infra#436)`);
-              continue;
-            }
+        const limited = recordLimit(lastError);
+        if (pool && poolEntry && limited) {
+          const { state, now } = limited;
+          const next = selectToken(pool, state, now, new Set([poolEntry.label]));
+          if (next.kind === "exhausted") {
+            exhaustedUntil = next.earliestReset;
             break;
           }
+          // One rotation per request, and never after a tool call: the
+          // no-resend rule of booqi-app/app#318 row 1 holds for a rotation
+          // exactly as for any other retry.
+          if (!rotated && !turn.toolUseSeen) {
+            rotated = true;
+            rotateNow = true;
+            // A NEW session cannot be retried under the same id: the limited
+            // attempt already wrote that session's transcript, and the CLI
+            // refuses a reused `sessionId` ("Session ID ... is already in
+            // use", measured on 0.3.263). So a new-session request starts a
+            // fresh one. A resumed turn resumes the same session, which the
+            // CLI continues (it adds its own continuation note).
+            if (!resumeSessionId) newSessionId = randomUUID();
+            poolEntry = next.entry;
+            turn.poolToken = poolEntry.accessToken;
+            bridgeLog(`Claude Runner token pool: request ${requestId} retries once on slot ${next.index} '${poolEntry.label}' (sha256 ${poolEntry.fingerprint}) (infra#436)`);
+            continue;
+          }
+          break;
         }
 
         // A turn that called a tool is never run again -- not as a transient
@@ -1177,6 +1212,7 @@ async function handleStreamingResponse(
     }
     // Answer text already went out: end the stream with an error chunk, so
     // the consumer sees a failed stream rather than a finished answer.
+    turn.lateError = err?.message ?? String(err);
     if (!res.writableEnded) {
       writeSSE({
         id: requestId,

@@ -48,6 +48,13 @@ export const DEFAULT_COOLDOWN_MS = 30 * 60 * 1000;
  * bench a token for months.
  */
 export const MAX_COOLDOWN_MS = 8 * 24 * 60 * 60 * 1000;
+/**
+ * A pool label must look like a Fleet label (`secondary-setup-token`,
+ * `cell-pool-setup-token-1`, ...). Labels are LOGGED, so a pool whose label
+ * field holds anything else -- a token pasted into the wrong key, a newline
+ * that would forge a log line -- is refused before any label is printed.
+ */
+const LABEL_SHAPE = /^[A-Za-z0-9._-]{1,64}$/;
 /** Files larger than this are refused unread. A pool of ten tokens is ~2 KB. */
 const MAX_FILE_BYTES = 64 * 1024;
 
@@ -155,6 +162,8 @@ export function loadTokenPool(dir: string | undefined, log: (m: string) => void)
     const label = (e as any)?.label;
     const token = (e as any)?.accessToken;
     if (typeof label !== "string" || label.trim() === "") return reason(`entry ${i} has no label`);
+    // Checked before the label is ever printed (the duplicate message below).
+    if (!LABEL_SHAPE.test(label)) return reason(`entry ${i} has a label that is not of the form [A-Za-z0-9._-]{1,64}`);
     if (typeof token !== "string" || token.trim() === "") return reason(`entry ${i} has no accessToken`);
     if (labels.has(label)) return reason(`has the label '${label}' twice`);
     labels.add(label);
@@ -168,7 +177,7 @@ export function loadTokenPool(dir: string | undefined, log: (m: string) => void)
  * empty state (logged when it is not merely missing): the worst outcome is one
  * request on a limited token, which then records the cooldown again.
  */
-export function loadPoolState(dir: string, log: (m: string) => void): PoolState {
+export function loadPoolState(dir: string, log: (m: string) => void, now: number = Date.now()): PoolState {
   const path = join(dir, TOKEN_POOL_STATE_FILE);
   let text: string | null;
   try {
@@ -191,6 +200,11 @@ export function loadPoolState(dir: string, log: (m: string) => void): PoolState 
     for (const [label, c] of Object.entries(cooldowns as Record<string, any>)) {
       const until = Date.parse(String(c?.until));
       if (!Number.isFinite(until) || typeof c?.fingerprint !== "string") continue;
+      // The same cap as on write, applied on READ too: a state file the cell
+      // can write (or a clock jump) must not bench a token for years. A
+      // dropped entry costs at most one request on that token, which then
+      // records a fresh, capped cooldown.
+      if (until - now > MAX_COOLDOWN_MS) continue;
       out[label] = { until, fingerprint: c.fingerprint, reason: typeof c?.reason === "string" ? c.reason : "limit" };
     }
   }
