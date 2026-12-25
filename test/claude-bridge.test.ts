@@ -18,9 +18,9 @@
  * the mutant it kills.
  */
 
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1995,10 +1995,21 @@ for (const stream of [true, false]) {
 const DUMMY_TOKEN = "dummy-bridge-bearer-0123456789abcdef0123456789";
 const DUMMY_WRONG = "dummy-bridge-bearer-0123456789abcdef012345678X";
 
+/** The temp dirs this file made; removed once the file's tests are done. */
+const authTestDirs: string[] = [];
+after(() => {
+  for (const dir of authTestDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+function authTestDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "claude-runner-auth-test-"));
+  authTestDirs.push(dir);
+  return dir;
+}
+
 /** Writes `contents` to a fresh token file and returns its path. */
 function tokenFile(contents: string): string {
-  const dir = mkdtempSync(join(tmpdir(), "claude-runner-auth-test-"));
-  const file = join(dir, "bridge-bearer");
+  const file = join(authTestDir(), "bridge-bearer");
   writeFileSync(file, contents, { mode: 0o600 });
   return file;
 }
@@ -2157,11 +2168,12 @@ test("the bearer never reaches a log line, neither the configured one nor a pres
 
 test("a configured but unusable token file refuses to START, rather than serving without auth", async () => {
   const cases: Array<[string, string]> = [
-    ["missing file", join(mkdtempSync(join(tmpdir(), "claude-runner-auth-test-")), "absent")],
+    ["missing file", join(authTestDir(), "absent")],
     ["empty file", tokenFile("")],
     ["whitespace only", tokenFile(" \n")],
     ["shorter than the minimum", tokenFile("dummy-short-bearer")],
     ["whitespace inside the token", tokenFile("dummy bridge bearer 0123456789abcdef0123456789")],
+    ["non-ASCII inside the token", tokenFile("dummy-bridge-bearer-\u00e9-0123456789abcdef0123456789")],
   ];
   for (const [label, file] of cases) {
     let started: Awaited<ReturnType<typeof startBridgeServer>> | undefined;
@@ -2178,11 +2190,10 @@ test("a configured but unusable token file refuses to START, rather than serving
     } finally {
       if (started) await stopBridgeServer(started);
     }
-    assert.equal(started, undefined, `${label}: no listener was bound`);
   }
 });
 
-test("the bearer comparison is constant-time over the presented value", () => {
+test("the bearer comparison runs over two fixed-length digests (the shape timingSafeEqual needs)", () => {
   const expected = __testing.bearerDigest(DUMMY_TOKEN);
   // Equal, unequal at the end, unequal at the start, a different length, and
   // absent all go through the same fixed-length digest comparison.

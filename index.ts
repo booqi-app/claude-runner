@@ -572,6 +572,16 @@ const claudeRunnerPlugin = {
           const pluginEnabled = ctx.config.plugins?.entries?.["claude-runner"];
           if (pluginEnabled) {
             await ensureBridgeRunning(ctx, bridgeOpts);
+            // This branch advertises the placeholder key, which a bridge with
+            // the bearer gate on refuses: every turn would get 401. Say so
+            // once, at discovery, instead of leaving it to the first turn.
+            if (bridgeOpts.authTokenFile) {
+              ctx.logger?.error?.(
+                "Claude Runner: authTokenFile is set, but this provider is plugin-advertised with the"
+                + " placeholder key, so every turn will get 401. Declare models.providers.claude-runner"
+                + " with apiKey set to the bridge bearer (the config-declared route).",
+              );
+            }
             reportSessionAffinityRoute(ctx, "plugin-advertised", MODELS.length);
             return {
               provider: {

@@ -189,7 +189,7 @@ export interface BridgeConfig {
    * SHA-256 digest of the token, and answers every request on every route and
    * method that does not carry the same token with 401 -- before any handler
    * runs. A file that is missing, unreadable, empty, shorter than
-   * `MIN_AUTH_TOKEN_LENGTH` or has whitespace inside the token stops the bridge
+   * `MIN_AUTH_TOKEN_LENGTH` or holds anything but printable ASCII stops the bridge
    * from starting, so a broken setup can never serve without auth.
    *
    * Why: a preview cell's runner listens on a loopback that other processes
@@ -223,8 +223,11 @@ export function readAuthTokenFile(raw: unknown): string | undefined {
 /**
  * Validates the CONTENTS of the token file and returns the token. Leading and
  * trailing whitespace (a trailing newline from `echo` or `openssl rand`) is
- * dropped; whitespace inside is refused. Error messages carry lengths only,
- * never the contents.
+ * dropped. What is left must be printable ASCII (0x21-0x7E): whitespace inside
+ * would never parse as one bearer, and a non-ASCII token could never match,
+ * because Node reads header bytes as latin1 -- both would be a permanent 401
+ * that only shows up at the first turn, so they are refused at start instead.
+ * Error messages carry lengths only, never the contents.
  */
 export function readAuthToken(contents: string): string {
   const token = contents.trim();
@@ -233,8 +236,11 @@ export function readAuthToken(contents: string): string {
       `claude-runner: authTokenFile holds a ${token.length}-char token; at least ${MIN_AUTH_TOKEN_LENGTH} chars are required.`,
     );
   }
-  if (/\s/.test(token)) {
-    throw new Error("claude-runner: authTokenFile holds a token with whitespace inside it; a bearer is one word.");
+  if (!/^[\x21-\x7E]+$/.test(token)) {
+    throw new Error(
+      "claude-runner: authTokenFile holds a token with whitespace or non-ASCII characters inside it;"
+      + " a bearer is one word of printable ASCII.",
+    );
   }
   return token;
 }

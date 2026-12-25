@@ -372,13 +372,14 @@ test("authTokenFile: absent means no auth, a path is carried, anything else stop
   }
 });
 
-test("readAuthToken trims the file, enforces the minimum length, refuses inner whitespace, never echoes it", () => {
+test("readAuthToken trims the file, enforces the minimum length, refuses whitespace and non-ASCII inside, never echoes it", () => {
   const ok = "d".repeat(MIN_AUTH_TOKEN_LENGTH);
   assert.equal(MIN_AUTH_TOKEN_LENGTH, 32);
   assert.equal(readAuthToken(ok), ok);
   assert.equal(readAuthToken(`${ok}\n`), ok);
   assert.equal(readAuthToken(`  ${ok}\r\n`), ok);
-  for (const bad of ["", "\n", "d".repeat(MIN_AUTH_TOKEN_LENGTH - 1), `dummy${" ".repeat(1)}${ok}`, `dummy\t${ok}`]) {
+  for (const bad of ["", "\n", "d".repeat(MIN_AUTH_TOKEN_LENGTH - 1), `dummy${" ".repeat(1)}${ok}`, `dummy\t${ok}`,
+    `dummy\u00e9${ok}`, `dummy\u20ac${ok}`, `dummy\x7f${ok}`, `dummy\x00${ok}`]) {
     assert.throws(
       () => readAuthToken(bad),
       (err: Error) => /authTokenFile/.test(err.message) && !err.message.includes("dummy") && !err.message.includes(ok),
