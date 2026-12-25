@@ -180,6 +180,75 @@ export interface BridgeConfig {
    * the preset.
    */
   systemPromptMode?: SystemPromptMode;
+  /**
+   * Path of a file holding the bearer every request to the bridge must carry
+   * (`Authorization: Bearer <token>`). Opt-in: an ABSENT key means no check at
+   * all, which is the behaviour every existing install already has.
+   *
+   * When it is set, the bridge reads the file once at start, keeps only a
+   * SHA-256 digest of the token, and answers every request on every route and
+   * method that does not carry the same token with 401 -- before any handler
+   * runs. A file that is missing, unreadable, empty, shorter than
+   * `MIN_AUTH_TOKEN_LENGTH` or has whitespace inside the token stops the bridge
+   * from starting, so a broken setup can never serve without auth.
+   *
+   * Why: a preview cell's runner listens on a loopback that other processes
+   * share (booqi-app/infra#447 option B), and without a credential any of them
+   * could spend the token pool. A file rather than the value itself so the
+   * token never sits in `config.json` next to non-secret settings.
+   */
+  authTokenFile?: string;
+}
+
+/** The shortest bearer `authTokenFile` may hold (booqi-app/infra#447: min 32 chars). */
+export const MIN_AUTH_TOKEN_LENGTH = 32;
+
+/**
+ * Reads the `authTokenFile` configuration value. Three states: absent ->
+ * `undefined` (no auth, unchanged behaviour); a non-blank string -> the path;
+ * anything else (`null`, `""`, a number, ...) -> throws at configuration load,
+ * because a typo must not silently switch the check off.
+ */
+export function readAuthTokenFile(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string" || raw.trim() === "") {
+    throw new Error(
+      `claude-runner: authTokenFile must be a non-empty path string when present, got ${raw === null ? "null" : typeof raw}`
+      + `${typeof raw === "string" ? " (blank)" : ""}. Remove the key to run without bridge auth.`,
+    );
+  }
+  return raw;
+}
+
+/**
+ * Validates the CONTENTS of the token file and returns the token. Leading and
+ * trailing whitespace (a trailing newline from `echo` or `openssl rand`) is
+ * dropped; whitespace inside is refused. Error messages carry lengths only,
+ * never the contents.
+ */
+export function readAuthToken(contents: string): string {
+  const token = contents.trim();
+  if (token.length < MIN_AUTH_TOKEN_LENGTH) {
+    throw new Error(
+      `claude-runner: authTokenFile holds a ${token.length}-char token; at least ${MIN_AUTH_TOKEN_LENGTH} chars are required.`,
+    );
+  }
+  if (/\s/.test(token)) {
+    throw new Error("claude-runner: authTokenFile holds a token with whitespace inside it; a bearer is one word.");
+  }
+  return token;
+}
+
+/**
+ * The token of an `Authorization: Bearer <token>` header, or `undefined` when
+ * the header is absent, not a string, of another scheme, or not exactly one
+ * scheme word plus one token. The scheme is matched case-insensitively
+ * (RFC 9110 section 11.1); the token is returned exactly as sent.
+ */
+export function parseBearer(header: unknown): string | undefined {
+  if (typeof header !== "string") return undefined;
+  const match = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(header);
+  return match ? match[1] : undefined;
 }
 
 /** @see BridgeConfig.systemPromptMode */
@@ -1360,6 +1429,9 @@ export function buildBridgeOptions(extConfig: Record<string, unknown>): Extensio
     // NOT a cast, for the same reason as `tools`: a non-boolean throws here,
     // at configuration load, rather than being read as truthy per request.
     contextBar: readContextBar(extConfig.contextBar),
+    // NOT a cast: a present but unusable value throws here, so a typo cannot
+    // quietly switch the bridge auth off.
+    authTokenFile: readAuthTokenFile(extConfig.authTokenFile),
   };
 }
 

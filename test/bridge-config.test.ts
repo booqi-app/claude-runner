@@ -18,6 +18,10 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 import {
+  MIN_AUTH_TOKEN_LENGTH,
+  parseBearer,
+  readAuthToken,
+  readAuthTokenFile,
   affinityExaminationSummary,
   applySessionHint,
   buildBridgeOptions,
@@ -330,7 +334,7 @@ test("buildBridgeOptions carries every other configured value", () => {
     JSON.parse('{"port":1,"skipPermissions":false,"maxTurns":2,"queueMinDelayMs":3,'
       + '"queueMaxDelayMs":4,"queueMaxConcurrency":5,"sessionTtlMs":6,"maxRetries":8,"tools":["T"],'
       + '"strictMcpConfig":false,"effort":"high","maxBudgetUsd":7,"systemPromptMode":"replace",'
-      + '"contextBar":false}'),
+      + '"contextBar":false,"authTokenFile":"/run/bridge-bearer"}'),
   );
 
   assert.deepEqual(opts, {
@@ -349,7 +353,54 @@ test("buildBridgeOptions carries every other configured value", () => {
     maxBudgetUsd: 7,
     systemPromptMode: "replace",
     contextBar: false,
+    authTokenFile: "/run/bridge-bearer",
   });
+});
+
+// ── Opt-in bridge bearer auth (booqi-app/infra#447 option B, slice 1) ──
+
+test("authTokenFile: absent means no auth, a path is carried, anything else stops the load", () => {
+  // Absent: the default every existing install has.
+  assert.equal(readAuthTokenFile(undefined), undefined);
+  assert.equal(buildBridgeOptions({}).authTokenFile, undefined);
+  // Present and usable.
+  assert.equal(readAuthTokenFile("/etc/booqi/bridge-bearer"), "/etc/booqi/bridge-bearer");
+  // Present but unusable: a typo must not quietly switch the check off.
+  for (const bad of [null, "", "   ", 0, 1, false, true, {}, ["/x"]]) {
+    assert.throws(() => readAuthTokenFile(bad), /authTokenFile/, JSON.stringify(bad));
+    assert.throws(() => buildBridgeOptions({ authTokenFile: bad }), /authTokenFile/, JSON.stringify(bad));
+  }
+});
+
+test("readAuthToken trims the file, enforces the minimum length, refuses inner whitespace, never echoes it", () => {
+  const ok = "d".repeat(MIN_AUTH_TOKEN_LENGTH);
+  assert.equal(MIN_AUTH_TOKEN_LENGTH, 32);
+  assert.equal(readAuthToken(ok), ok);
+  assert.equal(readAuthToken(`${ok}\n`), ok);
+  assert.equal(readAuthToken(`  ${ok}\r\n`), ok);
+  for (const bad of ["", "\n", "d".repeat(MIN_AUTH_TOKEN_LENGTH - 1), `dummy${" ".repeat(1)}${ok}`, `dummy\t${ok}`]) {
+    assert.throws(
+      () => readAuthToken(bad),
+      (err: Error) => /authTokenFile/.test(err.message) && !err.message.includes("dummy") && !err.message.includes(ok),
+      JSON.stringify(bad.length),
+    );
+  }
+});
+
+test("parseBearer takes exactly one Bearer token, scheme case-insensitive", () => {
+  assert.equal(parseBearer("Bearer abc"), "abc");
+  assert.equal(parseBearer("bearer abc"), "abc");
+  assert.equal(parseBearer("BEARER\tabc"), "abc");
+  assert.equal(parseBearer("Bearer   abc  "), "abc");
+  for (const bad of [undefined, null, 1, ["Bearer abc"], "", "Bearer", "Bearer ", "Bearerabc", "Basic abc",
+    "abc", "Bearer abc def", " Bearer abc", "Token abc", "Bearer abc\n"]) {
+    assert.equal(parseBearer(bad), undefined, JSON.stringify(bad));
+  }
+});
+
+test("the plugin config schema admits authTokenFile as a string", () => {
+  const schema = JSON.parse(readFileSync(join(repoRoot, "openclaw.plugin.json"), "utf-8")).configSchema;
+  assert.equal(schema.properties.authTokenFile.type, "string");
 });
 
 // ── The rest of the options object is unaffected ────────────────────

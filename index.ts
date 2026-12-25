@@ -326,6 +326,10 @@ async function ensureBridgeRunning(
     // for every new option and silently drops the ones someone forgot.
     bridgeServer = await startBridgeServer({ ...config, workDir });
     ctx.logger?.info?.(`Claude Runner bridge listening on 127.0.0.1:${config.port}`);
+    // Whether the bearer gate is on, never the token or its path's contents.
+    ctx.logger?.info?.(
+      `Claude Runner bridge auth: ${config.authTokenFile ? "bearer required" : "off (no authTokenFile configured)"}`,
+    );
 
     // The SDK session's MCP servers decide whether this bridge can reach any
     // tool at all. With the built-in tools restricted, a silently dropped
