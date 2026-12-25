@@ -73,6 +73,10 @@
         "type": "boolean",
         "description": "Whether every answer ends with the context status bar (fill bar, turn count, token count). Default true. false switches it off on both the streaming and the non-streaming path; the usage/context fields of the response are unaffected. A non-boolean value stops the bridge at configuration load."
       },
+      "authTokenFile": {
+        "type": "string",
+        "description": "Opt-in bridge auth. Path of a file holding a bearer (at least 32 chars of printable ASCII, no whitespace); when set, every request to the bridge without `Authorization: Bearer <that token>` gets 401 on every route and method. Absent = no check (unchanged behaviour). A set but missing, unreadable, short or malformed file stops the bridge from starting. The token is never logged. See booqi-app/infra#447."
+      },
       "mcpServers": {
         "type": "object",
         "additionalProperties": { "type": "object" },

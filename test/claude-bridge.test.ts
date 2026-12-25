@@ -18,14 +18,20 @@
  * the mutant it kills.
  */
 
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   __testing,
   executeWithRetries,
   resolveConversation,
   SESSION_AFFINITY_HEADERS,
+  startBridgeServer,
+  stopBridgeServer,
   type QueryFn,
 } from "../src/claude-bridge.ts";
 import type { AffinityHeaderExamination } from "../src/bridge-config.ts";
@@ -1975,3 +1981,230 @@ for (const stream of [true, false]) {
     assert.equal(headerNamed(r.res, "x-should-retry"), "false");
   });
 }
+
+// ── Opt-in bearer auth on the bridge (booqi-app/infra#447 option B, slice 1) ──
+//
+// AC-7: "A request to the runner port without the cell's bearer gets 401;
+// with it, the turn runs. The test fails when the check is reverted." These
+// tests drive the REAL listener (`startBridgeServer` on an ephemeral port) over
+// real HTTP, because the gate lives in the request handler and a unit-level
+// call of a helper would not prove that every route sits behind it.
+//
+// The tokens below are dummies made up for this file. None is a credential.
+
+const DUMMY_TOKEN = "dummy-bridge-bearer-0123456789abcdef0123456789";
+const DUMMY_WRONG = "dummy-bridge-bearer-0123456789abcdef012345678X";
+
+/** The temp dirs this file made; removed once the file's tests are done. */
+const authTestDirs: string[] = [];
+after(() => {
+  for (const dir of authTestDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+function authTestDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "claude-runner-auth-test-"));
+  authTestDirs.push(dir);
+  return dir;
+}
+
+/** Writes `contents` to a fresh token file and returns its path. */
+function tokenFile(contents: string): string {
+  const file = join(authTestDir(), "bridge-bearer");
+  writeFileSync(file, contents, { mode: 0o600 });
+  return file;
+}
+
+/**
+ * Starts the real server with a fake SDK and a captured log, runs `body`
+ * against it, and always stops it again. `calls` counts the SDK `query()`
+ * invocations: a refused request must leave it at zero.
+ */
+async function withServer(
+  authTokenFile: string | undefined,
+  body: (ctx: { base: string; calls: Captured[]; logs: string[] }) => Promise<void>,
+): Promise<void> {
+  const calls: Captured[] = [];
+  const logs: string[] = [];
+  __testing.setQuery(fakeQuery(calls, "success"));
+  __testing.setLog((message) => logs.push(message));
+  const server = await startBridgeServer({ ...config, port: 0, authTokenFile });
+  try {
+    const address = server.address() as AddressInfo;
+    await body({ base: `http://127.0.0.1:${address.port}`, calls, logs });
+  } finally {
+    await stopBridgeServer(server);
+    __testing.setQuery(undefined);
+    __testing.setLog(undefined);
+  }
+}
+
+const CHAT_BODY = JSON.stringify({
+  model: "claude-runner/claude-opus-4-6",
+  stream: false,
+  messages: [{ role: "user", content: "hello" }],
+});
+
+/**
+ * Every route and method the handler knows, plus one it does not. The gate
+ * must sit in front of ALL of them: a route left out is a way to reach the
+ * runner (or read its session list) without the bearer.
+ */
+const EVERY_ROUTE: ReadonlyArray<{ method: string; path: string; body?: string }> = [
+  { method: "POST", path: "/v1/chat/completions", body: CHAT_BODY },
+  { method: "GET", path: "/health" },
+  { method: "GET", path: "/v1/health" },
+  { method: "GET", path: "/v1/models" },
+  { method: "GET", path: "/v1/sessions" },
+  { method: "GET", path: "/v1/sessions/conv-1" },
+  { method: "POST", path: "/v1/sessions/conv-1/compact" },
+  { method: "OPTIONS", path: "/v1/chat/completions" },
+  { method: "HEAD", path: "/health" },
+  { method: "PUT", path: "/v1/chat/completions", body: CHAT_BODY },
+  { method: "GET", path: "/no-such-route" },
+];
+
+async function send(
+  base: string,
+  route: { method: string; path: string; body?: string },
+  authorization?: string,
+): Promise<{ status: number; text: string; headers: Headers }> {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (authorization !== undefined) headers.authorization = authorization;
+  const res = await fetch(base + route.path, { method: route.method, headers, body: route.body });
+  return { status: res.status, text: await res.text(), headers: res.headers };
+}
+
+test("AC-7: with a bearer configured, a request WITHOUT it gets 401 on every route and no turn runs", async () => {
+  await withServer(tokenFile(DUMMY_TOKEN), async ({ base, calls }) => {
+    for (const route of EVERY_ROUTE) {
+      const res = await send(base, route);
+      assert.equal(res.status, 401, `${route.method} ${route.path} without a bearer`);
+      assert.match(res.headers.get("www-authenticate") ?? "", /^Bearer\b/, `${route.method} ${route.path} names the scheme`);
+    }
+    assert.equal(calls.length, 0, "no SDK query ran for a refused request");
+  });
+});
+
+test("AC-7: with a bearer configured, a WRONG or malformed bearer gets 401 and no turn runs", async () => {
+  const refused = [
+    `Bearer ${DUMMY_WRONG}`,                    // same length, last char differs
+    `Bearer ${DUMMY_TOKEN.slice(0, -1)}`,        // a prefix of the right token
+    `Bearer ${DUMMY_TOKEN}x`,                    // the right token plus one char
+    `Bearer ${DUMMY_TOKEN} ${DUMMY_TOKEN}`,      // two tokens
+    `Basic ${DUMMY_TOKEN}`,                      // the right token, wrong scheme
+    DUMMY_TOKEN,                                 // no scheme at all
+    `Bearer${DUMMY_TOKEN}`,                      // no separator
+    "Bearer ",                                   // scheme, no token
+    "Bearer",
+    "",
+  ];
+  await withServer(tokenFile(DUMMY_TOKEN), async ({ base, calls }) => {
+    for (const authorization of refused) {
+      for (const route of [EVERY_ROUTE[0], EVERY_ROUTE[1], EVERY_ROUTE[4]]) {
+        const res = await send(base, route, authorization);
+        assert.equal(res.status, 401, `${route.method} ${route.path} with ${JSON.stringify(authorization.replace(DUMMY_TOKEN, "<token>"))}`);
+      }
+    }
+    assert.equal(calls.length, 0, "no SDK query ran for a refused request");
+  });
+});
+
+test("AC-7: with a bearer configured, the RIGHT bearer reaches the handlers and the turn runs", async () => {
+  await withServer(tokenFile(DUMMY_TOKEN), async ({ base, calls }) => {
+    const chat = await send(base, EVERY_ROUTE[0], `Bearer ${DUMMY_TOKEN}`);
+    assert.equal(chat.status, 200, chat.text);
+    assert.equal(JSON.parse(chat.text).choices[0].message.content.startsWith("ok"), true);
+    assert.equal(calls.length, 1, "exactly one SDK query ran");
+
+    // The scheme is case-insensitive (RFC 9110 section 11.1).
+    const health = await send(base, EVERY_ROUTE[1], `bearer ${DUMMY_TOKEN}`);
+    assert.equal(health.status, 200);
+    const models = await send(base, EVERY_ROUTE[3], `Bearer ${DUMMY_TOKEN}`);
+    assert.equal(models.status, 200);
+    const unknown = await send(base, EVERY_ROUTE[10], `Bearer ${DUMMY_TOKEN}`);
+    assert.equal(unknown.status, 404, "an authorised request to an unknown route is still a 404");
+  });
+});
+
+test("AC-7: a token file with a trailing newline is accepted (the file form a shell writes)", async () => {
+  await withServer(tokenFile(`${DUMMY_TOKEN}\n`), async ({ base }) => {
+    assert.equal((await send(base, EVERY_ROUTE[1], `Bearer ${DUMMY_TOKEN}`)).status, 200);
+    assert.equal((await send(base, EVERY_ROUTE[1])).status, 401);
+  });
+});
+
+test("opt-in: with NO bearer configured, every request behaves as before (existing cells do not change)", async () => {
+  await withServer(undefined, async ({ base, calls }) => {
+    const chat = await send(base, EVERY_ROUTE[0]);
+    assert.equal(chat.status, 200, chat.text);
+    assert.equal(calls.length, 1);
+    assert.equal((await send(base, EVERY_ROUTE[1])).status, 200);
+    assert.equal((await send(base, EVERY_ROUTE[3])).status, 200);
+    assert.equal((await send(base, EVERY_ROUTE[7])).status, 204);
+    // A caller that already sends OpenClaw's placeholder key is not refused either.
+    assert.equal((await send(base, EVERY_ROUTE[1], "Bearer claude-runner-local")).status, 200);
+  });
+});
+
+test("the bearer never reaches a log line, neither the configured one nor a presented one", async () => {
+  await withServer(tokenFile(DUMMY_TOKEN), async ({ base, logs }) => {
+    await send(base, EVERY_ROUTE[0]);
+    await send(base, EVERY_ROUTE[0], `Bearer ${DUMMY_WRONG}`);
+    await send(base, EVERY_ROUTE[0], `Bearer ${DUMMY_TOKEN}`);
+    // Positive control: the refusals ARE logged, so an empty search below is
+    // a search over real lines, not over nothing.
+    assert.equal(logs.filter((l) => l.includes("bridge auth: refused")).length, 2, logs.join("\n"));
+    for (const line of logs) {
+      // The shared prefix of the two dummies is 45 chars; any 16-char window
+      // of either token in a line is a leak.
+      for (const secret of [DUMMY_TOKEN, DUMMY_WRONG]) {
+        for (let i = 0; i + 16 <= secret.length; i += 8) {
+          assert.equal(line.includes(secret.slice(i, i + 16)), false, `log line leaks a token slice: ${line.length} chars`);
+        }
+      }
+    }
+  });
+});
+
+test("a configured but unusable token file refuses to START, rather than serving without auth", async () => {
+  const cases: Array<[string, string]> = [
+    ["missing file", join(authTestDir(), "absent")],
+    ["empty file", tokenFile("")],
+    ["whitespace only", tokenFile(" \n")],
+    ["shorter than the minimum", tokenFile("dummy-short-bearer")],
+    ["whitespace inside the token", tokenFile("dummy bridge bearer 0123456789abcdef0123456789")],
+    ["non-ASCII inside the token", tokenFile("dummy-bridge-bearer-\u00e9-0123456789abcdef0123456789")],
+  ];
+  for (const [label, file] of cases) {
+    let started: Awaited<ReturnType<typeof startBridgeServer>> | undefined;
+    try {
+      await assert.rejects(
+        (async () => { started = await startBridgeServer({ ...config, port: 0, authTokenFile: file }); })(),
+        (err: Error) => {
+          assert.match(err.message, /authTokenFile/, label);
+          assert.equal(err.message.includes("dummy"), false, `${label}: the error does not quote the file contents`);
+          return true;
+        },
+        label,
+      );
+    } finally {
+      if (started) await stopBridgeServer(started);
+    }
+  }
+});
+
+test("the bearer comparison runs over two fixed-length digests (the shape timingSafeEqual needs)", () => {
+  const expected = __testing.bearerDigest(DUMMY_TOKEN);
+  // Equal, unequal at the end, unequal at the start, a different length, and
+  // absent all go through the same fixed-length digest comparison.
+  assert.equal(__testing.bearerMatches(expected, `Bearer ${DUMMY_TOKEN}`), true);
+  assert.equal(__testing.bearerMatches(expected, `Bearer ${DUMMY_WRONG}`), false);
+  assert.equal(__testing.bearerMatches(expected, `Bearer X${DUMMY_TOKEN.slice(1)}`), false);
+  assert.equal(__testing.bearerMatches(expected, "Bearer short"), false);
+  assert.equal(__testing.bearerMatches(expected, undefined), false);
+  assert.equal(__testing.bearerMatches(expected, [`Bearer ${DUMMY_TOKEN}`] as unknown as string), false);
+  // The digest is fixed-length whatever the token length, which is what lets
+  // timingSafeEqual run without a length short-circuit in front of it.
+  assert.equal(expected.length, 32);
+  assert.equal(__testing.bearerDigest("x").length, 32);
+});

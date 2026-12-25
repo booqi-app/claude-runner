@@ -15,7 +15,8 @@
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { randomUUID, createHash } from "node:crypto";
+import { randomUUID, createHash, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { query as sdkQuery } from "@anthropic-ai/claude-agent-sdk";
 // `.ts`, not `.js`. install.sh ships the TypeScript sources uncompiled, so a
 // `./bridge-config.js` specifier resolves only under a loader that rewrites
@@ -28,6 +29,8 @@ import {
   examineAffinityHeaders,
   normaliseChatSessionId,
   normaliseSystemPromptMode,
+  parseBearer,
+  readAuthToken,
   readContextBar,
   resolveSystemPrompt,
   wrapSystemPromptAsInstructions,
@@ -1476,6 +1479,48 @@ function scheduleCompaction(conversationId: string, lastResult: string): void {
 
 // ── Server lifecycle ────────────────────────────────────────────────
 
+// ── Opt-in bearer auth (booqi-app/infra#447 option B, slice 1) ──────────────
+
+/** SHA-256 of a bearer. Fixed length whatever the input, see `bearerMatches`. */
+function bearerDigest(token: string): Buffer {
+  return createHash("sha256").update(token, "utf8").digest();
+}
+
+/**
+ * Whether an `Authorization` header carries the configured bearer.
+ *
+ * Constant-time over the presented value: both sides are hashed to 32 bytes
+ * first, so `timingSafeEqual` always compares two equal-length buffers and
+ * there is no length short-circuit in front of it. A header that does not
+ * parse is compared as the empty string, so the absent and malformed cases
+ * take the same path as a wrong token.
+ */
+function bearerMatches(expected: Buffer, header: unknown): boolean {
+  const presented = parseBearer(header);
+  const same = timingSafeEqual(expected, bearerDigest(presented ?? ""));
+  return presented !== undefined && same;
+}
+
+/**
+ * Reads `authTokenFile` once, at start, and returns the token's digest -- the
+ * token itself is not kept. `undefined` when the key is absent (no auth).
+ * Throws when the key is set but the file cannot serve as a bearer: a bridge
+ * that was asked for auth and cannot have it must not start without it.
+ * Messages name the path and the error code or length, never the contents.
+ */
+function loadAuthDigest(authTokenFile: string | undefined): Buffer | undefined {
+  if (authTokenFile === undefined) return undefined;
+  let contents: string;
+  try {
+    contents = readFileSync(authTokenFile, "utf8");
+  } catch (err: any) {
+    throw new Error(
+      `claude-runner: authTokenFile ${JSON.stringify(authTokenFile)} cannot be read (${err?.code ?? "error"}); the bridge does not start without its bearer.`,
+    );
+  }
+  return bearerDigest(readAuthToken(contents));
+}
+
 /**
  * Test seam. Not used by the runtime.
  *
@@ -1512,6 +1557,9 @@ export const __testing = {
    * deploy-and-read step it exists to serve. (Review finding, b1006-1 loop F.)
    */
   handleCompletions,
+  /** The bearer comparison, exposed so its shape can be asserted directly. */
+  bearerDigest,
+  bearerMatches,
 };
 
 export function startBridgeServer(config: BridgeConfig): Promise<ReturnType<typeof createServer>> {
@@ -1520,6 +1568,10 @@ export function startBridgeServer(config: BridgeConfig): Promise<ReturnType<type
   // has streamed -- would leave the stream without its `[DONE]`. Validating
   // here makes that throw unreachable for any config this server accepts.
   readContextBar(config.contextBar);
+  // Same reasoning for the bearer: read and validated before a socket is
+  // bound, so a configured-but-broken token file means no listener at all,
+  // never a listener without auth.
+  const authDigest = loadAuthDigest(config.authTokenFile);
   sessionStore = new SessionStore(config.sessionTtlMs);
   requestQueue = new RequestQueue(
     config.queueMaxConcurrency ?? 1,
@@ -1533,6 +1585,22 @@ export function startBridgeServer(config: BridgeConfig): Promise<ReturnType<type
       res.setHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
       res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Session-Id, X-Conversation-Id");
       res.setHeader("Access-Control-Expose-Headers", "X-Context-Fill-Percent, X-Context-Window");
+
+      // The gate. FIRST, before any route or method is looked at, so no route
+      // (health, models, sessions, compaction, completions, OPTIONS, an
+      // unknown path) answers anything but 401 without the bearer. The body is
+      // not read. The log line names the method and the reason only: never the
+      // header, and not the URL either (a session path carries an id).
+      if (authDigest && !bearerMatches(authDigest, req.headers.authorization)) {
+        const reason = req.headers.authorization === undefined ? "no bearer" : "wrong bearer";
+        bridgeLog(`claude-runner bridge auth: refused ${JSON.stringify(req.method ?? "")} request: ${reason}`);
+        res.writeHead(401, {
+          "Content-Type": "application/json",
+          "WWW-Authenticate": 'Bearer realm="claude-runner"',
+        });
+        res.end(JSON.stringify({ error: { message: "Unauthorized", type: "authentication_error" } }));
+        return;
+      }
 
       if (req.method === "OPTIONS") {
         res.writeHead(204);
